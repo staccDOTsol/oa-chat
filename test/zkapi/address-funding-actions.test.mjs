@@ -2,14 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import zkapiClient from '@openanonymity/zkapi-browser-sdk/client';
 import { addressFundingWallet } from '../../chat/zkapi/services/addressFundingProvider.mjs';
-import { fundingAmount, fundingEthAmount, fundingDestination, runAddressAction, withdrawalDestination } from '../../chat/zkapi/services/addressFunding.js';
+import { fundingEthAmount, fundingDestination, runAddressAction, withdrawalDestination } from '../../chat/zkapi/services/addressFunding.js';
 
 const recipient = '0x2222222222222222222222222222222222222222';
 const savedRecipient = '0x3333333333333333333333333333333333333333';
 const funding = {
     chain_id: 11155111,
-    contract_address: '0x4444444444444444444444444444444444444444',
-    demo_billing_token_address: '0x5555555555555555555555555555555555555555'
+    contract_address: '0x4444444444444444444444444444444444444444'
 };
 
 function fixture(t, extra = {}) {
@@ -27,6 +26,7 @@ function fixture(t, extra = {}) {
         if (nativeDescriptor) Object.defineProperty(zkapiClient, 'isNativeEthFunding', nativeDescriptor);
         else delete zkapiClient.isNativeEthFunding;
     });
+    t.mock.method(addressFundingWallet, 'getWithdrawalFeeBudget', async () => ({ shortfallWei: '0', transactionFeeWei: '100', feeReserveWei: '200' }));
     const authorizations = [];
     t.mock.method(addressFundingWallet, 'withAuthorizedAction', async (authorization, action) => {
         authorizations.push(authorization);
@@ -37,14 +37,6 @@ function fixture(t, extra = {}) {
     return { owner, authorizations };
 }
 
-test('amount parsing preserves six-decimal units and rejects ambiguous or excessive values', () => {
-    assert.equal(fundingAmount(' 2.123456 '), '2123456');
-    assert.equal(fundingAmount('0.000001'), '1');
-    for (const invalid of ['', '0', '-1', '1e2', '1,000', '1.0000001', '1000000.000001', 'NaN']) {
-        assert.throws(() => fundingAmount(invalid), undefined, invalid);
-    }
-});
-
 test('exact ETH returns preserve 18-decimal precision and reject rounding or exponent notation', () => {
     assert.equal(fundingEthAmount('0.000000000000000001'), '1');
     assert.equal(fundingEthAmount(' 1.123456789012345678 '), '1123456789012345678');
@@ -53,9 +45,9 @@ test('exact ETH returns preserve 18-decimal precision and reject rounding or exp
     }
 });
 
-test('destinations reject zero, token and vault addresses before any signer action', () => {
+test('destinations reject zero and vault addresses before any signer action', () => {
     assert.equal(fundingDestination(recipient, funding), recipient);
-    for (const invalid of ['', 'not an address', `0x${'0'.repeat(40)}`, funding.contract_address, funding.demo_billing_token_address]) {
+    for (const invalid of ['', 'not an address', `0x${'0'.repeat(40)}`, funding.contract_address]) {
         assert.throws(() => fundingDestination(invalid, funding), undefined, invalid);
     }
 });
@@ -80,12 +72,12 @@ test('Next rechecks the saved ETH intent before authorizing its exact native uni
     assert.equal(calls, 1);
 });
 
-test('resuming a saved deposit authorizes the SDK public pending_deposit amount', async t => {
+test('a saved deposit cannot resume until its fee quote can be rechecked', async t => {
     const { owner, authorizations } = fixture(t, { config: { funding, pending_deposit: { amount: 4750000, phase: 'prepared' } } });
     owner.depositAmount = null;
-    owner.fundingFlow = { verifyReady() { assert.fail('a saved SDK deposit must keep its original amount'); } };
-    await runAddressAction(owner, { kind: 'deposit', phase: 'wallet' }, () => {}, async () => {});
-    assert.deepEqual(authorizations, [{ kind: 'deposit', amount: '4750000' }]);
+    owner.fundingFlow = { verifyReady() { assert.fail('an unquotable saved deposit must not be re-prepared'); } };
+    await assert.rejects(runAddressAction(owner, { kind: 'deposit', phase: 'wallet' }, () => {}, async () => {}), /Check the saved deposit status/);
+    assert.deepEqual(authorizations, []);
 });
 
 test('failed readiness after fee or balance changes never enters signer authorization', async t => {
@@ -98,10 +90,8 @@ test('failed readiness after fee or balance changes never enters signer authoriz
     assert.deepEqual(authorizations, []);
 });
 
-test('fresh deposits require a native deployment and a prepared read-only funding flow', async t => {
+test('fresh deposits require a prepared read-only funding flow', async t => {
     const { owner, authorizations } = fixture(t);
-    owner.fundingFlow = { verifyReady() { assert.fail('an ERC20 deployment cannot authorize an ETH deposit'); } };
-    await assert.rejects(runAddressAction(owner, { kind: 'deposit', phase: 'wallet' }, () => {}, async () => {}), /Enter a deposit amount before choosing Deposit/);
     zkapiClient.config = { funding: { ...funding, billing_asset: 'native_eth' } };
     owner.fundingFlow = null;
     await assert.rejects(runAddressAction(owner, { kind: 'deposit', phase: 'wallet' }, () => {}, async () => {}), /Enter a deposit amount before choosing Deposit/);
@@ -121,7 +111,7 @@ test('prepared withdrawal destination and mode take precedence over edited input
     const { owner, authorizations } = fixture(t, { config: { funding, prepared_withdrawal: { destination: savedRecipient, mode: 'escape' } } });
     assert.equal(withdrawalDestination(owner), savedRecipient);
     await runAddressAction(owner, { kind: 'withdraw', phase: 'wallet' }, () => {}, async () => {});
-    assert.deepEqual(authorizations, [{ kind: 'withdrawal', destination: savedRecipient, mode: 'escape', noteId: 7 }]);
+    assert.deepEqual(authorizations, [{ kind: 'withdrawal', feeLimitWei: '100', destination: savedRecipient, mode: 'escape', noteId: 7 }]);
 });
 
 test('background withdrawal retry uses its own persisted destination, note and mode', async t => {
@@ -129,7 +119,7 @@ test('background withdrawal retry uses its own persisted destination, note and m
         withdrawals: [{ recordId: 'background-9', destination: savedRecipient, noteId: 9, mode: 'escape' }]
     });
     await runAddressAction(owner, { kind: 'withdraw', phase: 'wallet', withdrawalRecordId: 'background-9' }, () => {}, async () => {});
-    assert.deepEqual(authorizations, [{ kind: 'withdrawal', destination: savedRecipient, mode: 'escape', noteId: 9 }]);
+    assert.deepEqual(authorizations, [{ kind: 'withdrawal', feeLimitWei: '100', destination: savedRecipient, mode: 'escape', noteId: 9 }]);
 });
 
 test('explicit escape recovery authorizes escape while retaining the interrupted mutual destination', async t => {
@@ -137,7 +127,7 @@ test('explicit escape recovery authorizes escape while retaining the interrupted
         prepared_withdrawal: { destination: savedRecipient, mode: 'mutual', phase: 'reserving' } } });
     owner.withdrawMode = 'escape';
     await runAddressAction(owner, { kind: 'escape', phase: 'settling' }, () => {}, async () => {});
-    assert.deepEqual(authorizations, [{ kind: 'withdrawal', destination: savedRecipient, mode: 'escape', noteId: 7 }]);
+    assert.deepEqual(authorizations, [{ kind: 'withdrawal', feeLimitWei: '100', destination: savedRecipient, mode: 'escape', noteId: 7 }]);
 });
 
 test('finalization authorizes the selected saved note rather than the active note', async t => {
@@ -198,4 +188,90 @@ test('unsafe native pending and changed prepared operations cannot fall back to 
     zkapiClient.config.pending_deposit.funding_quote_available = true;
     await assert.rejects(runAddressAction(owner, { kind: 'deposit', phase: 'wallet' }, () => {}, async () => {}), /saved deposit changed/);
     assert.deepEqual(authorizations, []);
+});
+
+test('an unfunded withdrawal is rejected before settlement, proof or signer authorization', async t => {
+    const { owner, authorizations } = fixture(t);
+    t.mock.method(addressFundingWallet, 'getWithdrawalFeeBudget', async () => ({ shortfallWei: '50', chainId: 1, address: recipient }));
+    let starts = 0;
+    await assert.rejects(runAddressAction(owner, { kind: 'withdraw' }, () => {}, async () => { starts++; }), /ETH more/);
+    assert.equal(starts, 0);
+    assert.deepEqual(authorizations, []);
+});
+
+test('a fee increase requires review before any withdrawal work starts', async t => {
+    const { owner, authorizations } = fixture(t);
+    owner.withdrawalFees = { quote: { feeReserveWei: '150' } };
+    let starts = 0;
+    await assert.rejects(runAddressAction(owner, { kind: 'withdraw' }, () => {}, async () => { starts++; }), /fees changed/);
+    assert.equal(starts, 0);
+    assert.deepEqual(authorizations, []);
+});
+
+// -- Sponsored withdrawals -------------------------------------------------------
+//
+// A withdrawal that pays its network fee out of itself is bound to a holding
+// address (its record's `destination`) and names who is paid in `payout`. The
+// signer must hold the operation to the person's own address, never to the
+// holding address, and to the figures that were shown.
+
+const payee = '0x6666666666666666666666666666666666666666';
+const holding = '0x7777777777777777777777777777777777777777';
+
+test('a new sponsored withdrawal is authorized for the typed address, with the bounds that were shown', async t => {
+    const { owner, authorizations } = fixture(t);
+    await runAddressAction(owner, { kind: 'withdraw', sponsored: { feeCapWei: '10000000000000', maxCostWei: '49125000000000000' } },
+        () => {}, async () => {});
+    assert.equal(authorizations.length, 1);
+    assert.deepEqual(authorizations[0], {
+        kind: 'withdrawal', destination: recipient, mode: 'mutual', noteId: 7,
+        sponsored: { feeCapWei: '10000000000000', maxCostWei: '49125000000000000' }
+    });
+    // Anything that is not a decimal amount is dropped: the signer then holds
+    // to the paymaster's own pinned figures, not to a string it cannot read.
+    authorizations.length = 0;
+    await runAddressAction(owner, { kind: 'withdraw', sponsored: { feeCapWei: '1e9', maxCostWei: -1, extra: 'x' } }, () => {}, async () => {});
+    assert.deepEqual(authorizations[0].sponsored, {});
+    // A withdrawal with no sponsored plan carries no such field at all.
+    authorizations.length = 0;
+    await runAddressAction(owner, { kind: 'withdraw' }, () => {}, async () => {});
+    assert.equal('sponsored' in authorizations[0], false);
+});
+
+test('a saved sponsored plan or record is authorized for its payee, not its holding address', async t => {
+    const { owner, authorizations } = fixture(t);
+    // The prepared plan of the page.
+    zkapiClient.config = { funding, prepared_withdrawal: { mode: 'mutual', phase: 'prepared', note_id: 7, fee_payer: 'payout',
+        destination: holding, payout: payee } };
+    await runAddressAction(owner, { kind: 'withdraw', sponsored: {} }, () => {}, async () => {});
+    assert.equal(authorizations[0].destination, payee);
+    assert.equal(authorizations[0].mode, 'mutual');
+    // A record of a sponsored escape: authorization to finish it names the
+    // payee too, and is sponsored.
+    zkapiClient.config = { funding };
+    zkapiClient.withdrawals = [{ recordId: 'r-1', noteId: 7, mode: 'escape', feePayer: 'payout', destination: holding, payout: payee,
+        transit: { account: holding } }];
+    authorizations.length = 0;
+    await runAddressAction(owner, { kind: 'escape-finalize', withdrawalRecordId: 'r-1' }, () => {}, async () => {});
+    assert.deepEqual(authorizations[0], { kind: 'finalization', noteId: 7, destination: payee, sponsored: {} });
+    // A wallet-paid record is as it was: no destination, nothing sponsored.
+    zkapiClient.withdrawals = [{ recordId: 'r-2', noteId: 7, mode: 'escape', destination: recipient }];
+    authorizations.length = 0;
+    await runAddressAction(owner, { kind: 'escape-finalize', withdrawalRecordId: 'r-2' }, () => {}, async () => {});
+    assert.deepEqual(authorizations[0], { kind: 'finalization', noteId: 7 });
+});
+
+test('collecting a payout is authorized for the record\'s payee and its own holding address, and only for such a record', async t => {
+    const { owner, authorizations } = fixture(t);
+    zkapiClient.withdrawals = [{ recordId: 'r-3', noteId: 7, mode: 'mutual', feePayer: 'payout', destination: holding, payout: payee,
+        transit: { account: holding }, fundsWaitingInTransit: true }];
+    await runAddressAction(owner, { kind: 'transit-collect', withdrawalRecordId: 'r-3', sponsored: { feeCapWei: '5' } }, () => {}, async () => {});
+    assert.deepEqual(authorizations[0], { kind: 'collection', destination: payee,
+        sponsored: { feeCapWei: '5', transitAccount: holding } });
+    // A record without a holding address, or one that is wallet-paid, has none.
+    zkapiClient.withdrawals = [{ recordId: 'r-4', noteId: 7, mode: 'mutual', destination: recipient }];
+    await assert.rejects(runAddressAction(owner, { kind: 'transit-collect', withdrawalRecordId: 'r-4' }, () => {}, async () => {}),
+        /Choose the withdrawal to collect first/);
+    await assert.rejects(runAddressAction(owner, { kind: 'transit-collect', withdrawalRecordId: 'missing' }, () => {}, async () => {}),
+        /Choose the withdrawal to collect first/);
 });

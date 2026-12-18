@@ -4,10 +4,16 @@ A ChatGPT-like AI chat app that implements [unlinkable inference](https://openan
 
 The web app runs entirely in the browser. Each session uses a fresh ephemeral access key obtained via blind signatures, so no party — including the OA system and the inference provider — can link your identity to your inference activity or link sessions to each other.
 
-For Open WebUI and other OpenAI-compatible clients, the command-line daemon
-has moved to [zkapi-clientd](https://github.com/OpenAnonymity/zkapi/tree/main/zkapi-clientd) in `OpenAnonymity/zkapi`.
-It provides a local streaming API funded with private ETH, with a short mainnet
-quick start. Ticket support remains in this web app; the new daemon is zkAPI-only.
+For Open WebUI and other OpenAI-compatible clients, two local streaming APIs exist:
+
+- [`oa-clientd`](oa-clientd/README.md), a Go module in [`oa-clientd/`](oa-clientd/),
+  is paid with your OA account's inference tickets. A computer is authorized
+  through an OA web app approval that is being introduced on OA staging first;
+  the web app on this branch does not include it yet, and setup against a
+  deployment without it stops with a clear error. See its guide and
+  [docs/DAEMON_AUTHORIZATION.md](docs/DAEMON_AUTHORIZATION.md) for the rollout.
+- [zkapi-clientd](https://github.com/OpenAnonymity/zkapi/tree/main/zkapi-clientd) in
+  `OpenAnonymity/zkapi` is funded with private ETH, with a short mainnet quick start.
 
 ### Highlights
 - **Unlinkable inference**: Every session uses an ephemeral, blind-signature-backed access key. The inference provider sees anonymous requests with no way to identify the user behind them or link them across sessions.
@@ -19,6 +25,19 @@ quick start. Ticket support remains in this web app; the new daemon is zkAPI-onl
 - **Multimodal**: Images, PDFs, Word documents (`.docx`), and audio attachments.
 - **Right panel**: Ticket registration, access issuance/expiry, and an activity timeline (logs are memory-only per tab).
 - **OpenZoo leCore context recall**: An optional browser-local reducer for long text conversations, applied to chat and Parallel/Council lane requests across ticket and zkAPI inference. [How it works](docs/OPENZOO_LECORE_CONTEXT.md).
+
+### Recent updates — November 2026
+
+The public client includes the fixes used by the production app through
+November 11, 2026: improved retry and resend after model changes, provider-error
+recovery, browser storage and ticket-sync recovery, zero-data-retention provider
+routing, and local ticket-usage history. Existing public protocol-version support
+and `oa-clientd` remain available in this repository.
+
+This source update excludes staging request-timing collection and staging-only
+feature rollouts. The commercial subscription and checkout interface remains in
+the separate commercial host. See [the source-sync notes](docs/PUBLIC_MAIN_SYNC.md)
+for scope and validation.
 
 ### Quick start
 1. Clone the repo.

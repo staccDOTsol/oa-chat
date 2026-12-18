@@ -1,7 +1,9 @@
+import { statusIcon } from './StatusIcon.js';
 import zkapiClient from '@openanonymity/zkapi-browser-sdk/client';
 import { deriveZkapiUxState } from '../services/zkapiUxState.mjs';
 import { zkapiErrorMessage } from '../services/zkapiErrorCopy.mjs';
 import { walletMethodText } from '../services/walletMethod.mjs';
+import { versionCopyText } from '../versioning/copy.mjs';
 
 function escapeFallback(value) {
     return String(value ?? '')
@@ -12,11 +14,24 @@ function escapeFallback(value) {
         .replaceAll("'", '&#039;');
 }
 
+// The version facade's state, or null: a build with more than one live version
+// has it, every other build (and any read that fails) does not, and says what
+// it always said. It adds one fact to the derivation: a frozen balance.
+function versionState() {
+    try {
+        const state = zkapiClient.oaVersioning?.state?.();
+        return state && typeof state === 'object' ? state : null;
+    } catch {
+        return null;
+    }
+}
+
 export function getZkapiExperience(app, sessionId = app?.state?.currentSessionId) {
     const state = deriveZkapiUxState({
         snapshot: zkapiClient.snapshot(),
         transition: app?.integration?.getTransition?.() || app?.newChatSettlementState || null,
-        sessionId
+        sessionId,
+        version: versionState()
     });
     // Keep status on the System Panel consistent with the selected wallet UI.
     for (const key of ['primary', 'composerPrimary', 'balancePrimary', 'panelPrimary', 'closingPrimary']) {
@@ -41,7 +56,7 @@ function stateGlyph(primary) {
         return '<span class="zkapi-state-glyph zkapi-state-glyph--waiting" aria-hidden="true"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.25" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 4.75v3.5l2.25 1.35" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.4"/></svg></span>';
     }
     if (primary.tone === 'error') {
-        return '<span class="zkapi-state-glyph zkapi-state-glyph--error" aria-hidden="true">!</span>';
+        return statusIcon('attention');
     }
     if (primary.tone === 'success') {
         return '<span class="zkapi-state-glyph zkapi-state-glyph--success" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="m3.25 8.25 3 3 6.5-6.5" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6"/></svg></span>';
@@ -86,7 +101,7 @@ function renderActivityRows(state, escapeHtml = escapeFallback, limit = 4) {
 function renderSettlementAction(state) {
     const action = state.settlementAction;
     if (!['stop', 'retry'].includes(action)) return '';
-    return `<button type="button" class="btn-ghost-hover rounded-md border border-border px-2 py-1 text-xs" data-zkapi-settlement-action="${action}" aria-label="${action === 'stop' ? 'Stop waiting for previous chat' : 'Retry finishing previous chat'}">${action === 'stop' ? 'Stop waiting' : 'Retry'}</button>`;
+    return `<button type="button" class="zkapi-settlement-action" data-zkapi-settlement-action="${action}" aria-label="${action === 'stop' ? 'Pause the balance update; messages will not send until you retry' : 'Retry finishing previous chat'}">${action === 'stop' ? 'Pause update' : 'Retry'}</button>`;
 }
 
 export function attachZkapiSettlementActions(element, app) {
@@ -373,6 +388,20 @@ export function renderZkapiComposerStatus(element, app, stateOverride = null) {
     attachZkapiSettlementActions(element, app);
 }
 
+// The loaded protocol version for the chip's accessible name, or ''. Only a
+// build with more than one live version names it (VersionState.show); a
+// single-version build, the SDK-default build and every test without a facade
+// keep the chip's name exactly as it was.
+function versionLabel() {
+    try {
+        const state = versionState();
+        if (!state || state.show !== true) return '';
+        return versionCopyText('pill', { F: state.current?.label || state.current?.id });
+    } catch {
+        return '';
+    }
+}
+
 export function updateZkapiBalanceControl(button, app) {
     if (!button) return;
     const state = getZkapiExperience(app);
@@ -391,7 +420,8 @@ export function updateZkapiBalanceControl(button, app) {
     button.dataset.status = status;
     button.dataset.phase = primary.phase;
     button.dataset.zkapiUxProposal = state.proposal;
-    button.title = `${primary.title}. ${primary.detail}`;
+    const version = versionLabel();
+    button.title = `${primary.title}. ${primary.detail}${version ? ` · ${version}` : ''}`;
     button.setAttribute('aria-label', button.title);
     button.setAttribute('aria-busy', primary.busy ? 'true' : 'false');
     if (label) label.textContent = text;

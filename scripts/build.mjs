@@ -1,3 +1,4 @@
+import { productionProxyUrl } from './proxy-build-setting.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import fs from 'node:fs/promises';
@@ -5,8 +6,19 @@ import { createHash } from 'node:crypto';
 import { execSync } from 'node:child_process';
 import esbuild from 'esbuild';
 import { minify } from 'terser';
-import { buildZkapiAssets, resolveZkapiNetwork, zkapiBuildPlugins, zkapiBuildProvenance } from './zkapiBuild.mjs';
+import {
+    assertZkapiBundleEmission,
+    buildZkapiAssets,
+    planFromRegistry,
+    resolveZkapiNetwork,
+    resolveZkapiVerifierOrigin,
+    runtimeVersionTable,
+    verifyPlanOnDisk,
+    zkapiBuildPlugins,
+    zkapiBuildProvenance
+} from './zkapiBuild.mjs';
 import { prepareNanomemBrowser } from './prepareNanomemBrowser.mjs';
+import { injectSentry, resolveSentryConfig } from './sentryBuild.mjs';
 import {
     DEFAULT_PRODUCTION_ORG_ORIGIN,
     resolveBuildOrgOrigin,
@@ -38,7 +50,16 @@ const vectorDir = path.join(repoRoot, 'vector');
 const localInferenceDir = path.join(repoRoot, 'local_inference');
 const nanomemDir = path.join(repoRoot, 'nanomem');
 const configuredOrgOrigin = resolveBuildOrgOrigin();
+const sentryConfig = resolveSentryConfig();
 const zkapiNetwork = resolveZkapiNetwork();
+const zkapiDeployment = process.env.OA_ZKAPI_DEPLOYMENT || '';
+// The registry is validated before anything is built or cleaned. Null for a
+// ticket-only build, which carries no zkAPI at all.
+const zkapiPlan = zkapiNetwork ? planFromRegistry({ network: zkapiNetwork, deployment: zkapiDeployment }) : null;
+// The OA verifier origin the browser pins at runtime: the one every live
+// version's reviewed profile names (an exact HTTPS origin). Versions of one
+// network sharing an anonymity set must agree, or the build stops here.
+const zkapiVerifierOrigin = resolveZkapiVerifierOrigin({ network: zkapiNetwork, plan: zkapiPlan });
 const configuredWebAuthnRelayUrl = resolveBuildWebAuthnRelayUrl();
 const sameOriginOrgSetting = process.env.OA_ORG_SAME_ORIGIN;
 if (sameOriginOrgSetting && !['true', 'false'].includes(sameOriginOrgSetting)) {
@@ -60,6 +81,7 @@ const verifierOutagePolicySetting = process.env.OA_VERIFIER_OUTAGE_POLICY || 'ad
 if (!['strict', 'tolerant', 'advisory'].includes(verifierOutagePolicySetting)) {
     throw new Error('[build] OA_VERIFIER_OUTAGE_POLICY must be strict, tolerant or advisory');
 }
+const productionProxyUrlSetting = productionProxyUrl(process.env.OA_PROXY_URL);
 const demoProxyUrlSetting = process.env.OA_DEMO_PROXY_URL || '';
 if (demoProxyUrlSetting) {
     let demoProxyUrl;
@@ -154,6 +176,11 @@ const collectJsFiles = async (dir) => {
 };
 
 const build = async () => {
+    // Every live SDK must be installed and match its registry pin before
+    // dist/ is wiped, so a broken install never costs the last good output.
+    // The receipt lets buildZkapiAssets skip repeating the same reads below.
+    const zkapiVerification = zkapiPlan ? await verifyPlanOnDisk(zkapiPlan, { repoRoot }) : null;
+
     if (!(await pathExists(path.join(nanomemDir, 'src')))) {
         try {
             execSync('git submodule update --init nanomem', { cwd: repoRoot, stdio: 'pipe' });
@@ -217,7 +244,7 @@ const build = async () => {
 
     const result = await esbuild.build({
         entryPoints,
-        plugins: zkapiBuildPlugins(zkapiNetwork),
+        plugins: zkapiBuildPlugins(zkapiNetwork, zkapiDeployment, { plan: zkapiPlan }),
         bundle: true,
         splitting: true,
         format: 'esm',
@@ -239,8 +266,13 @@ const build = async () => {
             '.otf': 'file'
         },
         define: {
+            '__OA_PHONE_PAIRING__': JSON.stringify(process.env.OA_PHONE_PAIRING === 'true'),
             '__DEV__': 'false',
             '__OA_ZKAPI_NETWORK__': JSON.stringify(zkapiNetwork),
+            // Registry projection. Empty in ticket-only and SDK-default builds
+            // (chat/zkapi/boot.js treats an empty table as the legacy path).
+            '__OA_ZKAPI_VERSIONS__': JSON.stringify(zkapiPlan ? runtimeVersionTable(zkapiPlan) : []),
+            '__OA_ZKAPI_WALLET_DB__': JSON.stringify(zkapiPlan ? zkapiPlan.walletDatabase : ''),
             '__OA_ORG_SAME_ORIGIN__': JSON.stringify(sameOriginOrg),
             '__OA_PRODUCTION_ORG_ORIGIN__': JSON.stringify(
                 sameOriginOrg
@@ -249,13 +281,19 @@ const build = async () => {
             ),
             '__OA_DEMO_VERIFIER_BYPASS__': JSON.stringify(demoVerifierBypass),
             '__OA_DEMO_PROXY_URL__': JSON.stringify(demoProxyUrlSetting),
+            '__OA_PROXY_URL__': JSON.stringify(productionProxyUrlSetting),
             '__OA_VERIFIER_ORIGIN__': JSON.stringify(verifierOriginSetting),
+            '__OA_ZKAPI_VERIFIER_ORIGIN__': JSON.stringify(zkapiVerifierOrigin),
             '__OA_VERIFIER_OUTAGE_POLICY__': JSON.stringify(verifierOutagePolicySetting)
         },
         minify: true,
         metafile: true,
         logLevel: 'silent'
     });
+
+    // No emitted module may open the SDK default wallet database; every live
+    // store carries the lineage name. Reads what esbuild just wrote.
+    await assertZkapiBundleEmission({ plan: zkapiPlan, metafile: result.metafile, packageRoot: repoRoot });
 
     const outputs = result.metafile.outputs;
     const appEntry = path.resolve(entryPoints.app);
@@ -275,6 +313,12 @@ const build = async () => {
 
     const indexPath = path.join(outDir, 'index.html');
     let html = await fs.readFile(indexPath, 'utf8');
+    // The vendored relay runtime is copied, not part of the app bundle hash.
+    const libcurlHash = createHash('sha256').update(await fs.readFile(
+        path.join(outDir, 'vendor/libcurl/libcurl_full.js')
+    )).digest('hex').slice(0, 12);
+    html = html.replace("'vendor/libcurl/libcurl_full.js'", `'vendor/libcurl/libcurl_full.js?v=${libcurlHash}'`);
+    html = await injectSentry(html, { outDir, outputs, config: sentryConfig });
 
     if (sameOriginOrg || configuredOrgOrigin) {
         // Never warm production-org DNS in a same-origin or staging build.
@@ -292,7 +336,10 @@ const build = async () => {
     if (appCssPath) {
         html = html.replace('</head>', `    <link rel="stylesheet" href="${appCssPath}">\n</head>`);
     }
-    const sdkAssets = await buildZkapiAssets({ network: zkapiNetwork, outDir, repoRoot, build: esbuild.build });
+    const sdkAssets = await buildZkapiAssets({
+        network: zkapiNetwork, outDir, repoRoot, build: esbuild.build, deployment: zkapiDeployment, plan: zkapiPlan,
+        verified: zkapiVerification
+    });
     if (zkapiNetwork) {
         // Same fixed path each build, so version it by content: a stale cached
         // sheet otherwise survives a release and the new markup wears old styles.
@@ -360,7 +407,7 @@ const build = async () => {
 
     // Extract content hash from esbuild output filename for update checking
     if (appHash) {
-        const zkapi = await zkapiBuildProvenance({ network: zkapiNetwork, repoRoot, outDir, sdkAssets });
+        const zkapi = await zkapiBuildProvenance({ network: zkapiNetwork, repoRoot, outDir, sdkAssets, plan: zkapiPlan });
         await fs.writeFile(
             path.join(outDir, 'build.json'),
             JSON.stringify({
@@ -370,12 +417,17 @@ const build = async () => {
                     ? 'same-origin'
                     : configuredOrgOrigin || DEFAULT_PRODUCTION_ORG_ORIGIN,
                 webauthnRelayUrl: configuredWebAuthnRelayUrl,
+                zkapiVerifierOrigin,
                 verifierOrigin: verifierOriginSetting || 'https://verifier2.openanonymity.ai',
                 ...(zkapi ? { zkapi } : {})
             }, null, 2)
         );
     }
 
+    if (zkapiPlan?.versions.length) {
+        console.log(`Built zkAPI versions: ${zkapiPlan.versions.map(version => `${version.id} (${version.status})`).join(', ')}; `
+            + `deposits ${zkapiPlan.depositTarget ? `go to ${zkapiPlan.depositTarget}` : 'are unavailable'}`);
+    }
     console.log(`Built app bundle: ${appScriptPath}`);
     if (appCssPath) console.log(`Built app styles: ${appCssPath}`);
     console.log(`Built prelude bundle: ${preludeScriptPath}`);

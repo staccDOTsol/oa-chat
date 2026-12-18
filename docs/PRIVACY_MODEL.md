@@ -1,5 +1,21 @@
 # Privacy Model: Unlinkable Inference
 
+## Optional error reporting
+
+Builds with `SENTRY_DSN` explicitly set send limited uncaught JavaScript errors,
+bounded, explicitly instrumented request failures and a short catalogue of
+client incidents (a ticket sweep, a stream timeout, a failed local write or
+sync) to Sentry. Reports contain fixed error categories, allowlisted request
+phases/statuses, bucketed counts, four fixed-value tags (payment mode, surface,
+page visibility, online state), the failing operation's fixed steps and
+relative times (rounded to 100ms), and generated code locations — not
+exception text, chats, credentials, account identifiers, hosts, model names or
+cross-chat activity histories. Unscoped failures carry no trail.
+The direct transport still exposes source IP, browser HTTP metadata and error
+arrival time to Sentry. It is not covered by OA's inference relay or strongest
+metadata-unlinkability claims. Reporting is absent from unconfigured builds.
+See [SENTRY.md](SENTRY.md) for the exact data boundary and deployment controls.
+
 This document defines the full-system unlinkability and zero-trust model for
 oa-chat users, including the metadata tradeoff introduced when a user opts to
 sync inference tickets through a Google or pseudonymous username account.
@@ -19,9 +35,9 @@ what they asked. The user obtains an ephemeral API key through blind signatures
 and uses it to talk directly to the inference provider.
 
 These protocol guarantees do not hide network metadata. The command-line
-client defaults to direct HTTPS, which reveals the source IP to destination
-services and can let them correlate otherwise unlinkable requests. Its optional
-Wisp relay provides network-layer separation; see [Local API clients](#local-api-clients).
+clients (`oa-clientd` and `zkapi-clientd`) default to direct HTTPS, which reveals
+the source IP to destination services and can let them correlate otherwise
+unlinkable requests. Their optional Wisp relay or Tor routing (`relay_url`) provides network-layer separation; see [Local API clients](#local-api-clients).
 
 Optional Google or username ticket-wallet sync adds a stable account metadata
 surface that is not covered by the strongest form of this claim. The org still
@@ -32,8 +48,8 @@ for username accounts it knows the chosen stable pseudonym. Users requiring
 strict identity-unlinkability at the metadata layer must use the anonymous or
 random account-number flow.
 
-The command-line daemon also deliberately groups nearby requests onto one
-OpenRouter credential: its default fixed reuse window is 60 seconds. Calls using
+Outside Tor, the command-line daemons also deliberately group nearby requests onto one
+OpenRouter credential: the default fixed reuse window is 60 seconds. Calls using
 the same key are linkable by the provider, including calls from unrelated chats
 or different local clients. The CLI therefore does not claim cross-request or
 cross-chat unlinkability within that window. The configurable
@@ -63,8 +79,9 @@ link them across sessions. See blog post
 
 ### Local API clients
 
-The command-line client has moved to
-[zkapi-clientd](https://github.com/OpenAnonymity/zkapi/tree/main/zkapi-clientd) in `OpenAnonymity/zkapi` and now supports only zkAPI private
+Two local OpenAI-compatible clients exist. `oa-clientd`, described below, is paid
+with an OA account's inference tickets. The zkAPI client is
+[zkapi-clientd](https://github.com/OpenAnonymity/zkapi/tree/main/zkapi-clientd) in `OpenAnonymity/zkapi` and supports only zkAPI private
 ETH balances. Its [privacy and recovery boundaries](https://github.com/OpenAnonymity/zkapi/tree/main/zkapi-clientd/docs/PRIVACY.md)
 describe local authentication, direct HTTPS and optional relay metadata,
 bounded ephemeral-key reuse, financial activity logs, and transaction consent.
@@ -77,9 +94,66 @@ within the reuse window linkable by the provider. Wallet funding and withdrawal
 remain public Ethereum activity. No deployed endpoint or protocol is changed by
 the repository move.
 
+`oa-clientd` is this repository's local OpenAI-compatible API, paid with an OA
+account's inference tickets. Its source, build and full guide are in
+[`oa-clientd/`](../oa-clientd/README.md); the guide's Privacy, revocation and Files
+sections are the user-facing statement of the limits summarized here. It defaults
+to a loopback-only, key-free inference API, prompts go directly from it to the
+inference provider, direct HTTPS reveals this computer's IP, and outside Tor, calls
+within its key reuse window can share a provider key and are linkable by the provider.
+
 The historical dual-mode OA Chat daemon and its ticket privacy analysis remain
 in [the pre-migration source](https://github.com/OpenAnonymity/oa-chat/blob/de53408c20b101d1c1597730a3f065980b3e9c37/daemon/README.md). This web app's ticket
 privacy model below continues to apply to the browser.
+
+#### Account tickets on a local daemon
+
+Authorizing `oa-clientd` needs a browser approval and backend routes that are
+deployed only on OA staging; this branch's web app does not implement them, and
+against a deployment without them the daemon's setup stops before sending any
+account credential. The protocol and rollout are in
+[Authorizing oa-clientd](DAEMON_AUTHORIZATION.md). Where it is available:
+
+`oa-clientd` is another device on an account's encrypted wallet. The org receives
+only ciphertext it cannot open: the approving browser seals the sync key to a public
+key from the URL fragment, never from the org, and the wallet stays opaque blobs.
+Approval needs the code shown in the terminal, a click and a passkey; a link alone
+approves nothing.
+
+Account traffic and anonymous traffic use separate HTTP clients. Finalized tickets, keys
+and prompts carry no account credential, and prompts go directly to the provider.
+Redemption never triggers a sync, and sync never redeems. A daemon redeems only on the
+dedicated `/api/request_key/nonce`, with no fallback, under a random `X-OA-Redemption-Nonce`
+that scopes the org's replay; it is not derived from the account or wallet, so a browser that
+selects the same ticket cannot receive that key. Browsers stay on `/api/request_key`, send
+no nonce and keep their exact-batch replay recovery. Encrypted ticket leases only make
+clients avoid each other: they are not custody or a security boundary. A browser with lease
+support (staging) spends leased tickets last; a browser without it, including this branch's
+web app, ignores them, and the org's single-spend check decides either way.
+
+**What this adds.** A daemon syncs in the background whether or not a browser is open, so
+the org sees authenticated sync timing and ciphertext sizes more continuously than from
+an occasional browser session, and can attempt to correlate them with redemption. This is
+the Google and username tradeoff in section 5, applied to a long-running client; it is not
+the identity-free flow.
+
+**Visible as a class.** Daemon redemptions carry a fixed User-Agent and a nonce header that
+browsers do not send, and daemon sessions are marked, so while few people use oa-clientd a
+daemon redemption narrows to those accounts, even over Tor. This does not link a specific
+ticket to its issuance.
+
+**Keys on disk, revocation and recovery.** The sync key, session tokens and ticket replica
+are on that computer, protected by owner-only file permissions, not by a passphrase or the
+OS keychain: anyone who can read the profile can spend its tickets. The daemon's session is
+limited to the encrypted sync store; it cannot reach billing, the keyring or account
+settings. `oa-clientd logout` syncs, releases its lease, revokes the session and erases the
+local secrets, and refuses to erase unsynced spends unless forced. Revoking it from a
+signed-in browser (staging) stops its sync and makes it erase its sync key and tokens on its
+next sync, keeping its wallet file so unsynced spends are not lost. The wallet key does not
+rotate, so a revoked or lost computer keeps the key and any tickets it already copied; revoke
+it and spend or move those tickets. An interrupted redemption is recovered exactly: tickets
+and the nonce are reserved on disk before the first send, and only a later request at that
+price resends them.
 
 ### 1. Ticket issuance (blind signatures)
 
@@ -170,6 +244,18 @@ domains are derived locally; the client does not automatically send response URL
 to preview proxies, favicon services, or cited origins. A source origin sees the
 browser only after the user explicitly opens that link.
 
+Response rendering stays mostly inside this boundary. Citation and inline-link
+titles and domains are derived locally; the client never sends response URLs to
+preview proxies or to the cited origins, and a source origin sees the browser
+only after the user explicitly opens that link. Site icons are the one
+exception, by product decision on 2026-10-09 (they were removed on 2026-08-21
+and restored because unmarked sources were not recognisable): as an answer
+renders, the browser loads `https://icons.duckduckgo.com/ip3/<hostname>.ico`
+for each cited or linked hostname, so DuckDuckGo's icon service learns those
+hostnames and the browser's IP address at that moment. It receives the hostname
+only, never the path or query, and no referrer. Icons for the providers OA ships
+with are bundled and never requested.
+
 ### 4. Key verification (verifier)
 
 The client submits the key to the verifier for station compliance verification:
@@ -183,9 +269,28 @@ The client submits the key to the verifier for station compliance verification:
 Even if the verifier retained the key, it could not link it to a user identity
 because the key was issued through blind signatures with no user identity attached.
 
-Clients submit newly issued keys to the verifier before inference. An explicit,
-matching `verified` result records approval. Under the operator-approved policy
-matching existing production, transport failures/timeouts and transient HTTP
+Clients submit newly issued keys to the verifier before inference. Unverified
+continuation additionally requires an explicit client-side station ID/public-key
+pin scoped to the configured verifier origin, and local Ed25519 verification of
+the station signature over the exact station ID, provider key and expiry. The
+current operator trust list contains `oa-station` at verifier2 and
+`oa-production-station` at the existing production verifier origin. The latter
+pin was matched against both the TLS-protected verifier broadcast and production
+org trust cache on October 4, 2026; it permits temporary outages only. Neither an
+org `recentlyAttested` flag nor membership in a live broadcast adds a trusted
+station. The initial `oa-station` pin is the key observed in the HTTPS verifier
+broadcast on October 1, 2026; its operator identity was not independently
+confirmed through another channel. The release accepts that one-time trust
+bootstrap. Future broadcasts cannot add or rotate trusted pins; a reviewed
+client change is required. Unknown stations can still use matching successful verifier approvals;
+they cannot use any outage or advisory exception. For fallback, invalid station
+signatures always block. Known bans, expired keys and mismatched verifier
+approvals always block. A browser
+without the required signature-verification support also blocks fallback.
+
+An explicit,
+matching `verified` result records approval. Under the `strict` outage policy,
+transport failures/timeouts and transient HTTP
 errors (408, 500, 502, 503, 504) may activate an unexpired key as
 `verifier-unavailable` only when issuance reports `recentlyAttested === true`.
 HTTP 429 and the exact 503 `unverified` / `ownership_check_error` response may
@@ -203,6 +308,30 @@ user identity. A matching successful response upgrades the key; rejection clears
 it. A healthy broadcast alone never promotes it. Pending saved keys resume on
 use after reload; exhausted retries remain visibly unverified until expiry or
 replacement. Outage keys cannot enter shared-chat access payloads.
+
+The compiled `OA_VERIFIER_OUTAGE_POLICY` also supports `tolerant` and `advisory`;
+the production build defaults to `advisory`. Tolerant admits temporary outages,
+pending or malformed replies for locally authenticated pinned stations. Advisory
+also admits a verifier refusal, including `Invalid org signature`, for the
+staging pin. The production pin explicitly forbids that exception: negative
+ownership, invalid signatures and other explicit refusals block even inside a
+5xx or success envelope. This is an explicit operator trust exception: a valid pinned
+station signature establishes who issued the key, but does not establish org
+signature validity, provider-account ownership or logging/training settings.
+The interface retains `verifier-unavailable`/unverified status. This weaker
+assurance must not be described as verifier approval or zero-trust station
+compliance. The local trust policy revision is bound into saved fallback proofs;
+older unscoped advisory approvals and approvals under changed pins are invalid.
+Revisions include only the configured verifier origin's pins, so adding a
+production pin does not invalidate existing staging proofs.
+
+Browser zkAPI uses this same host policy after its SDK's request identity,
+spending-cap, quote, expiry, origin and evidence checks. It retains the raw key
+only in the active in-memory lease, projects the unverified status into the
+System Panel, and rechecks bans/current policy before each credential checkout.
+It does not put SDK keys in OA's ticket-key background retry queue; each new
+lease performs verification again. The wallet recovery journal, proof-file
+SHA-256 checks and signed settlement checks remain enforced.
 
 Ticket spending commits before the browser verification check. A hard verification
 failure still discards the bounded child key without restoring the ticket.
@@ -240,6 +369,15 @@ an OA sync account. In those opt-in flows:
    are inside ciphertext or represented only by HMAC-derived opaque IDs.
    For these accounts, redemption consumption does not trigger
    immediate sync; it propagates during the next initial/periodic sync.
+   Visible unlocked clients reconcile every 30 seconds and on foreground resume,
+   independently of whether a redemption occurred. Each installation also keeps
+   a separate encrypted removal snapshot at a stable HMAC-derived address so
+   concurrent devices cannot overwrite each other's spent/deleted-ticket state.
+   Its random writer ID is inside ciphertext and local account-scoped storage.
+   This adds a stable installation-level opaque record and increases sync traffic
+   and the frequency of observable ciphertext-size changes. Fixed scheduling
+   avoids a direct redemption-triggered request, but does not eliminate timing
+   or size correlation. Background/offline clients catch up on resume.
 7. Neither a provider identity nor a username can be linked onto an existing
    legacy account. Each resolves a dedicated account partition so it cannot
    inherit a namespace with historical ticket-sync metadata.
@@ -263,10 +401,12 @@ for implementation details.
 
 ### 6. Verifier fail-closed policy
 
-The browser and daemon require matching station/key approval or the narrow,
-explicitly unverified outage exception in section 4. Pending, unknown,
-mismatched, malformed and explicit refusal results fail closed; transport
-failures qualify only under that exception. Because ticket spending commits
+The browser requires matching station/key approval or the explicitly unverified
+trusted-station exception for its compiled policy in section 4. Under strict
+policy, pending, unknown, mismatched, malformed and explicit refusal results
+fail closed; transport failures qualify only under that exception. Tolerant
+and advisory browser builds also admit the documented trusted-station cases.
+These browser exceptions do not change the daemon policy. Because ticket spending commits
 before verification, a hard failed check discards the bounded child key but
 does not restore the ticket.
 
@@ -278,7 +418,7 @@ routing. The build rejects OA production hostnames and never queries the
 production verifier. Both exceptions label the result as a bypass rather than
 `verified`, exclude the credential from shared-access payloads, and identify
 the reduced assurance in the security UI. Production and ordinary staging
-builds retain station/key checks and only the explicit outage exception from
+builds retain station/key checks and only the trusted-station exceptions from
 section 4. See
 [Disposable Demo Frontend Routing](DEMO_DEPLOYMENT.md).
 
@@ -485,6 +625,15 @@ independent parties (universities, other organizations).
 
 ## Metadata Considerations
 
+Ticket-mode web OpenRouter requests include one fixed app attribution pair:
+`HTTP-Referer: https://chat.openanonymity.ai` and `X-Title: OA Chat`. This tells
+OpenRouter that the request belongs to the OA Chat app/cohort and enables its
+app rankings and aggregate usage attribution. The values are shared across
+production, staging and preview deployments; they contain no account, device,
+conversation, current-page path or query identifier. They do not remove the
+existing IP, timing, content or credential-reuse correlation surfaces. Composed
+providers such as the zkAPI SDK retain their separate attribution behavior.
+
 See blog post [Section 2.2: Traffic Mixing](https://openanonymity.ai/blog/unlinkable-inference/#22-traffic-mixing)
 for how network relays and mixing mitigate metadata leakage.
 
@@ -498,6 +647,7 @@ network layer, the following metadata vectors exist and should be mitigated:
 | CLI key reuse | The default 60-second fixed window shares one credential across eligible calls, including unrelated chats and local clients. The provider can link those calls, and they share the original aggregate cap. Set `key_reuse_window_seconds` to 0 for a fresh key per call; this does not hide IP addresses or prompt content. |
 | Browser User-Agent | Standard browser fingerprinting concern; use a common browser or randomize UA.                                                                                                                                       |
 | Account sync metadata | For Google and username accounts, the org can observe when an authenticated sync occurs, ciphertext sizes, and stable opaque blob IDs. It cannot decrypt wallet contents, but may attempt to correlate changes with redemption. A username also exposes the chosen stable pseudonym during authentication. Redemption does not trigger immediate sync; consumed state propagates during a later initial/periodic sync. |
+| zkAPI version cohort | When more than one zkAPI protocol version is built, the host that serves the app can see which version's asset paths and proxy route a browser requests (`/zkapi/**` versus `/zkapi/v2c/**`, `/zkapi-deployment/` versus `/zkapi-deployment-v2c/`) together with IP and time. Provider-visible headers and request parameters are identical across versions. See [Multi-version zkAPI payments](#multi-version-zkapi-payments). |
 
 
 These vectors do not reveal prompt contents or break the blind-signature proof,
@@ -555,6 +705,12 @@ settlement state; it does not receive account identities or chat content. OA's
 provider adapter sends inference with the ephemeral credential. Private note
 storage is browser-local and separate from account-backed chat/ticket sync.
 
+Before a new private key, the SDK may read the configured protocol server's
+unauthenticated, non-cacheable `GET /v2/time` (Sepolia sends its shared
+password as for other `/v2/*` calls). It carries no wallet, note, request or
+account data and the server keeps no state; it adds one request whose timing
+sits next to the existing quote and lease requests on the same transport.
+
 SDK protocol, manifest, configuration, and daemon requests explicitly omit
 account cookies, including on same-origin reverse-proxy paths. The host passes
 OA's existing opt-in proxy transport instead of creating a second proxy policy.
@@ -594,3 +750,229 @@ approvals, deposits and withdrawals remain visible to the chain/RPC; the extra
 funding account does not make these anonymous. Private-note secrets, proofs and
 recovery ownership remain in the SDK. No account identity, ticket contents or
 inference prompts enter the address-funding service.
+
+## Multi-version zkAPI payments
+
+Several zkAPI protocol versions can be built into one app (see
+[ZKAPI_VERSIONING.md](ZKAPI_VERSIONING.md) and
+[ZKAPI_PAYMENTS.md](ZKAPI_PAYMENTS.md#version-registry-and-lineage)). Today the
+registry has one live version per network and a dormant second version, so none
+of the version-specific behavior below runs; this section records what it does
+once a second version is live and what it does not hide. The host behaviors
+that second protocol needs (the service pause, the settling-chat disclosure,
+credited payouts, the exit kit, the other versions' history, giving up a
+balance) are implemented and are covered by the same rules. Sponsored
+withdrawals (the network fee paid from the withdrawal through the operator's
+relay) are implemented too and have their own subsection below.
+
+**Version selection is local.** A tab decides which SDK build to load from this
+browser's own wallet database (a read-only IndexedDB probe) and one validated
+one-shot hint in `sessionStorage`. No URL, hash, query parameter, `localStorage`
+preference or server response chooses it, and there is no version beacon: no
+request, query parameter, hash, header or body field carries a version
+identifier, and no `/version` request exists (the stylesheet's `?v=` is a
+content hash common to every build). The one signal is which paths the browser
+fetches: only the selected build's assets are requested, so the static host
+sees `/zkapi/v2c/**` for the newer build and `/zkapi/**` for the older one, and
+the proxy path `/zkapi-deployment-v2c/` or `/zkapi-deployment/`, with IP and
+time (see the table below). The probe's results (note ids, modes, phases) are
+memory-only; they are never logged, put in a URL or sent anywhere. The switch
+hint, the loop-guard
+log (`oa-zkapi-version-switch*`) and the upgrade intent (`oa-zkapi-upgrade-v1`,
+version ids and a stage only) are browser-local, are not in the account-sync
+allowlist and are never written into chats, exports or shares. A test pins the
+switch-protocol keys out of `chat/services`.
+
+**What the split reveals**
+
+| Party | Can distinguish versions? |
+| --- | --- |
+| Inference provider | No. Provider-visible request headers are rebuilt from an allowlist (`authorization`, `content-type`, `http-referer` set to the page origin, and a constant `x-title: oa-chat`) because the SDK generations send different sets (`x-title` is `oa-chat` in one and `zkAPI` in another). The registry also requires the inference base and request charge cap to be equal across live versions. A local-daemon access, whose request goes to the daemon rather than the provider, is left untouched. |
+| zkAPI service operator | Each version has its own vault, service base URL (its own hostname, or the same hostname under a path prefix) and proxy path, so an operator sees the users of its own deployment, as before. The anonymity set is split per vault: early users of a new version share a smaller set than the whole population. The app shows no set sizes and does not claim otherwise. |
+| Chain observers | Deposits and withdrawals are public per vault, as before. |
+| Static host or reverse proxy serving the app | Yes, by cohort. It sees whether a browser fetches `/zkapi/**` or `/zkapi/v2c/**` assets and which proxy route it uses, with IP and time. The SDK worker fetches proving keys with `credentials: 'same-origin'` and `cache: 'force-cache'` and loads its WASM through the default same-origin fetch, so cookies set on the app's own origin may accompany those requests; protocol, manifest and configuration requests use `credentials: 'omit'`. This change does not alter the SDK workers' credential mode (a patch was considered and declined because it would change the emitted assets of the live deployment). |
+
+Versioned builds add requests only to the app's own host: a no-store,
+credentials-omitted fetch of the served `browser-config.json` at boot (compared
+with the embedded hash) and a `/build.json` poll, the endpoint the app's update
+check already uses, every five minutes while the tab is visible and when it
+becomes visible. Neither carries wallet data. A build whose registry has one
+`active` version and nothing else (today's state) makes neither of these two
+requests; the app's own update check, which polls `/build.json` in every build,
+is unchanged.
+
+**Upgrading is publicly linkable.** Moving a balance to a newer version is a
+public withdrawal from the old vault followed by a public deposit into the new
+one. Both are ordinary Ethereum transactions that anyone can link by address,
+amount and time, and the upgrade review says so before it starts. Practical
+consequences:
+
+- The saved upgrade intent holds only version ids and a stage, so no amount is
+  carried into the deposit step, which is the ordinary funding flow. The exact
+  leftover balance is the easiest value to match between the two transactions;
+  the app does not suggest it.
+- A Send Ethereum user can choose a new browser-held funding address as the
+  withdrawal destination, only by an explicit click and with a warning that
+  this browser alone holds its key. That keeps the ETH reachable, but the same
+  address then appears on both sides of the upgrade. Depositing from a different
+  address, with a different amount and after a delay, makes the link less
+  obvious; it does not remove it.
+- Typed destinations may not be the current vault, a registry vault or this
+  browser's own funding address (funds sent there would be reachable only
+  through a scope the next version no longer shows).
+
+**Leftover ETH at a previous version's funding address.** Funding addresses are
+scoped per vault, so after an upgrade the older address can still hold ETH. The
+app lists those addresses from local data only. Reading a balance is an RPC
+request that ties that address to the RPC provider's view of the user's IP and
+time, so it happens only on an explicit **Check balance**, **Move to this
+address** or **Check saved transaction** action, once per click, with no timers
+or caching. The "Leftover ETH from a previous version" disclosure says, before
+the button, that checking links the older address to the current one at the
+provider. Returning the ETH reuses the same transport and signing rules as any
+other return.
+
+**Exit kit, other versions' history and giving up a balance.** These touch only
+local state, except where stated.
+
+- An exit kit is a user-initiated encrypted file that can move the whole
+  balance to any address. It is created in the browser with a generated 100-bit
+  passphrase (no person-chosen one), shown once and retyped; the key derivation
+  is local, so creating one makes no request. The passphrase and the file text
+  are never stored, logged, synced, placed in an activity record or written to
+  a clipboard (there is no Copy button: clipboards are read by managers and
+  synced between devices), and the file is saved by the person's own click.
+  This app cannot open a kit; that is the companion tool's job. The SDK can use
+  an exit RPC address of the person's own that it keeps in its own
+  `localStorage` key `zkapi-exit-rpc-url`; the app offers no way to set one and
+  never reads, writes or logs it, and because the SDK itself calls that
+  address, those reads do not go through the app's network proxy and that RPC
+  provider sees the user's IP and the time.
+- The payment history of the other versions is read from the shared wallet
+  database by a read-only, version-less IndexedDB transaction over the deposits
+  and withdrawals stores. It never loads the slot (note secrets, plans,
+  journals) or the archives, reads each store with a cursor and projects an
+  allowlist of public fields from every record as it arrives (so no more than
+  one raw record is held), keeps the rows in memory and makes no request.
+  Another version's note ids, destinations and hashes are public chain data,
+  but they tie this browser to them, so they are never logged, put in a URL or
+  sent anywhere.
+- Giving up a zero or dust balance retires the note through the SDK's own
+  archive transaction under the wallet lock. Nothing is sent, nothing is
+  deleted, and the secret stays in the SDK's `archives` store. It is an explicit
+  confirmed action, never automatic.
+- Claiming a credited payout is one ordinary public Ethereum transaction that
+  any account may send; it publicly ties the sending account to the credited
+  destination. The app offers it as an explicit action on the held payout's
+  row in Payment history and never claims on its own.
+
+**Limits.** The version a user holds is inherent in using that version's vault
+and is visible to its operator and on chain. A tab still running pre-rollout
+JavaScript is outside these controls. Operator-supplied notices and service
+messages are escaped and truncated, never rendered as links or instructions.
+
+### Sponsored withdrawals: the network fee paid from the withdrawal
+
+A withdrawal can pay its network fee out of its own payout, so the person
+needs no ETH to leave. This is implemented and **dormant**: the form offers it
+only when a reviewed profile pins a paymaster and a relay for the loaded
+version, and no shipped profile does yet. Details and the signer's rules:
+[ZKAPI_VERSIONING.md](ZKAPI_VERSIONING.md#117-sponsored-withdrawals-the-network-fee-paid-from-the-withdrawal).
+
+What it adds, and to whom:
+
+| Party | What it can see when a person chooses this way of paying |
+| --- | --- |
+| The operator's relay (a bundler) | The signed operation before the network does: the note's proof, the holding address the payout goes to, the signing account (its owner), the receiving address, the fee fields and the time. It is the operator's own service, reached through the app, and it learns the person's IP only as the app's host forwards it (whatever the host forwards for the operator's proxy path). The withdrawal's amount and receiving address are public on chain anyway; what the relay adds is the earlier sight and the timing. |
+| The app's host or reverse proxy | That this browser used the relay route (`<proxyPath>_bundler`), with IP and time, as it sees the operator's proxy path. The app's own code keeps no copy of the operation (the SDK journals its own in the local wallet database). |
+| Chain observers | A holding account (CREATE2, owned by the signing account, paying the receiving address) and the paymaster's fee. The signing account is tied to the receiving address publicly, exactly as the sender of an ordinary exit transaction is. |
+| The inference provider | Nothing. |
+
+Rules the app keeps:
+
+- The page never contacts the relay directly. It uses the app's own route,
+  which the generated hosting configuration forwards to the one URL the
+  reviewed profile pins. There is no person-chosen relay (that would route a
+  request around the app's proxy).
+- The relay is contacted only after the person chose "Paid from this
+  withdrawal": asking for a quote and starting the withdrawal are the two
+  contacts, and opening the form sends nothing. The form says, before
+  anything is sent, that the withdrawal goes through this app to the service's
+  relay and that the relay sees it and the receiving address.
+- Paying from the wallet stays the default and is always offered beside it; an
+  unavailable quote says why and keeps the wallet.
+- The Send Ethereum key signs a hash without a prompt, so the host judges each
+  operation where it would leave the browser (payee, note, mode, concession,
+  fee cap and cost against what the person confirmed, the pinned contracts
+  and the signing address) and refuses anything else with nothing sent. The
+  MetaMask method shows the wallet's own signature request for an opaque hash
+  and the host cannot verify the operation before it is signed in that method;
+  that gap is stated, and a proposed upstream hook would close it.
+- A record of such a withdrawal is read from the local wallet database like any
+  other: the allowlist gained six fields, the signed operation bodies are not
+  read, and the rows stay in memory.
+
+**Limits.** The relay is a service of the operator, so it can refuse, delay or
+log; a refused or delayed withdrawal can always be started again from the
+wallet. If the receiving address is a contract that rejects a plain ETH
+payment, the payout is held at the paymaster for that address to claim by one
+ordinary public transaction, which ties the sending account to it.
+
+### Proof setup trust: single-party development setup
+
+The payment protocol's proofs are Groth16 proofs, which are sound only if nobody
+knows the toxic waste of the setup the proving and verifying keys came from. A
+multi-party ceremony (`mpc-1`) needs one honest participant in each phase. The
+single-party development setup (`dev`) rests on the one party that generated it.
+Whoever holds the toxic waste of a vault's keys can forge proofs the vault's
+verifier and the operator's server accept: mint balance (service no deposit paid
+for), defeat an honest user's exit, and take deposits out of the vault. In
+upstream's terms the user's funds-safety guarantee and the operator's payment
+guarantee both fail. This is a soundness assumption on the vault's setup. It is
+separate from what a request reveals to the provider, the operator and the
+static host, which the rest of this section describes.
+
+The host accepts `mpc-1` and `dev` identically on Sepolia and on mainnet, by
+owner decision. It reports `dev` where an operator looks (a warning per live
+version in the build, `proofSetup` in `build.json`, a warning from the registry
+check) and does not block it. The app does not tell the person using it: a
+version on `dev` looks the same as one on `mpc-1`. Upstream, outside this
+repository, a single-party vault is an explicit opt-in at each step (the vault
+deployment script, the operator images and the exit-kit companion build take
+`ALLOW_DEV_SETUP=1`, the SDK package's build no longer refuses `dev` for
+mainnet since `4b955d9`, and default and release builds still accept only the
+pinned `mpc-1` keys); the guide lists each with its source. A vault deployed on
+`dev` keys cannot be switched to `mpc-1`:
+moving later is a new vault and a user migration, which is a public withdrawal
+and deposit and is linkable as described under upgrading. Version 1's repaired
+setup is also single-party (see [ZKAPI_PAYMENTS.md](ZKAPI_PAYMENTS.md)).
+Details: [ZKAPI_VERSIONING.md](ZKAPI_VERSIONING.md#single-party-development-proof-setup-known-limitation).
+
+
+## Optional commercial feature analytics
+
+The commercial web composition can opt into fixed-name feature usage events for
+Memory, Tab Tab, Parallel and Council through its existing Fathom loader. The
+standalone app has no reporter by default. Events have no prompt, response,
+memory content, model, account, chat, credential or ticket fields, and do not join
+accounts to inference keys. The analytics provider still sees ordinary network
+metadata and event timing; this feature telemetry is outside the cryptographic
+unlinkability guarantee. Browser Global Privacy Control and Do Not Track disable
+collection. See [event definitions and limits](FEATURE_ANALYTICS.md).
+
+Settings-change analytics use the same optional fixed-event boundary. Only the
+covered setting name and direction relative to its built-in default are reported;
+the previous and next values stay in the browser. No preference census, user
+history, identity, model selection or content is sent. See
+[FEATURE_ANALYTICS.md](FEATURE_ANALYTICS.md) for scope and exclusions.
+
+
+## Optional phone pairing
+
+The computer approves a fresh passkey prompt before sending the account master
+key encrypted under a QR-secret-bound ephemeral ECDH key. The org sees account
+identity, pairing time, source IPs and ciphertext sizes, and stores the resulting
+credential/encrypted wrapper. It cannot decrypt the mailbox messages from its
+retained values. Pairing links devices to an account; it does not make that account
+activity anonymous. It introduces no account identifiers into inference or ticket
+redemption. QR secrets and keys never enter telemetry. See [PHONE_PAIRING.md](PHONE_PAIRING.md).
